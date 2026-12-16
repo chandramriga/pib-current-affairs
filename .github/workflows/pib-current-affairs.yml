@@ -1,0 +1,167 @@
+name: Refresh PIB Current Affairs
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: pib-current-affairs
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch official PIB releases
+        shell: bash
+        run: |
+          mkdir -p scripts
+          cat > scripts/update_pib.py <<'PIB_PYTHON'
+          #!/usr/bin/env python3
+          """Fetch public PIB RSS and publish a bounded, attributed, static snapshot."""
+          import argparse, datetime as dt, hashlib, html, json, re, sys, time
+          from pathlib import Path
+          from urllib.parse import urlparse, parse_qs, urljoin
+          from urllib.request import Request, HTTPRedirectHandler, build_opener
+          from email.utils import parsedate_to_datetime
+          from html.parser import HTMLParser
+          import xml.etree.ElementTree as ET
+          ROOT=Path(__file__).resolve().parents[1]
+          OUT=ROOT/'current-affairs/feed.json'
+          LISTING='https://www.pib.gov.in/AllReleasem.aspx?lang=1&reg=1'
+          FEEDS=['https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3','https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=1']
+          RULES={
+          'Himachal Pradesh':['himachal pradesh','shimla','kullu','kangra','mandi district','chamba','kinnaur','lahaul','spiti','solan','sirmaur','bilaspur district','una district','hamirpur district'],
+          'Polity & Governance':['cabinet','parliament','constitution','legislation','bill','act','governance','commission','election','judiciary','panchayat','scheme','policy'],
+          'Economy':['economy','gdp','inflation','trade','export','investment','budget','tax','banking','finance','manufacturing','employment','msme','infrastructure'],
+          'Environment':['biodiversity','wetland','ramsar','climate','forest','wildlife','conservation','renewable energy','green hydrogen','pollution','national park','species'],
+          'Science & Technology':['isro','space','satellite','semiconductor','quantum','artificial intelligence','biotechnology','research','technology','innovation','digital','mission'],
+          'International Relations':['bilateral','summit','g20','brics','united nations','agreement','treaty','foreign','international cooperation','asean'],
+          'Social Issues':['health','education','women','children','tribal','nutrition','poverty','social justice','disability','skill development','welfare'],
+          'Geography & Agriculture':['agriculture','farmer','crop','irrigation','river','monsoon','soil','disaster','earthquake','fisheries','water resources'],
+          'Defence & Security':['defence','navy','army','air force','military','exercise','security','missile','coast guard'],
+          'History & Culture':['heritage','museum','archaeology','festival','culture',' unesco','monument','historical'],
+          'Sports':['sports','olympic','medal','championship','athlete']}
+          HIGH=['launch','approved','cabinet','scheme','mission','report','index','agreement','convention','act','bill','inaugurat','first','new','ramsar','policy','notification']
+          LOW=['congratulates','greets','condoles','birthday','tributes','greetings','expresses grief','pays homage']
+          def official(url):
+           p=urlparse(url);return p.scheme=='https' and p.hostname in {'pib.gov.in','www.pib.gov.in'} and not p.username and not p.password and p.port in (None,443)
+          class SafeRedirect(HTTPRedirectHandler):
+           def redirect_request(self,req,fp,code,msg,headers,newurl):
+            if not official(newurl): raise ValueError('Non-PIB redirect')
+            return super().redirect_request(req,fp,code,msg,headers,newurl)
+          def fetch(url):
+           if not official(url):raise ValueError('Non-PIB URL')
+           req=Request(url,headers={'User-Agent':'MCQPlayground-PIBReader/1.0 (public RSS reader)','Accept':'application/rss+xml, application/xml, text/xml, text/html;q=0.8'})
+           with build_opener(SafeRedirect()).open(req,timeout=25) as r:
+            data=r.read(5_000_001)
+            if len(data)>5_000_000:raise ValueError('Response too large')
+            return data
+          class Text(HTMLParser):
+           def __init__(self):super().__init__(convert_charrefs=True);self.parts=[];self.skip=0
+           def handle_starttag(self,t,a):
+            if t in ('script','style','iframe'):self.skip+=1
+            elif t in ('p','br','li','div','h1','h2','h3','tr'):self.parts.append('\n')
+           def handle_endtag(self,t):
+            if t in ('script','style','iframe'):self.skip=max(0,self.skip-1)
+            elif t in ('p','li','div','tr'):self.parts.append('\n')
+           def handle_data(self,d):
+            if not self.skip:self.parts.append(d)
+          def clean(s):
+           p=Text();p.feed(s or '');return '\n'.join(x for l in ''.join(p.parts).splitlines() if (x:=' '.join(l.split())))
+          def match(term,s):return bool(re.search(r'(?<!\w)'+re.escape(term.strip())+r'(?!\w)',s,re.I))
+          def classify(title,description):
+           t=title.lower();s=t+' '+description[:5000].lower(); scores={c:sum(3 if match(k,t) else 1 for k in keys if match(k,s)) for c,keys in RULES.items()};cats=[c for c in sorted(scores,key=scores.get,reverse=True) if scores[c]>0][:4] or ['General'];tags=list(dict.fromkeys(k.strip() for c in cats if c in RULES for k in RULES[c] if match(k,s)))[:15];hp=scores['Himachal Pradesh']>0
+           score=min(100,15+min(45,max(scores.values())*7)+min(30,sum(match(k,t) for k in HIGH)*12)+(25 if hp else 0));score=max(0,score-(50 if any(match(k,t) for k in LOW) and not hp else 0));return cats,tags,score,hp
+
+          def date(s):
+           try:d=parsedate_to_datetime(s)
+           except (ValueError,TypeError):
+            try:d=dt.datetime.fromisoformat(s.replace('Z','+00:00'))
+            except (ValueError,AttributeError):return None
+           if d.tzinfo is None:d=d.replace(tzinfo=dt.timezone(dt.timedelta(hours=5,minutes=30)))
+           return d.astimezone(dt.timezone.utc).isoformat()
+          def parse(raw,feed):
+           if b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():raise ValueError('Unexpected XML declarations')
+           root=ET.fromstring(raw);items=[]
+           for item in root.iter():
+            if item.tag.split('}')[-1] not in ('item','entry'):continue
+            fields={c.tag.split('}')[-1]:c for c in item}
+            def val(*keys):
+             for k in keys:
+              if k in fields:
+               f=fields[k];v=f.text or f.attrib.get('href','')
+               if v:return v
+             return ''
+            title=clean(val('title'));url=urljoin(feed,html.unescape(val('link')));published=date(val('pubDate','published','updated','date'));body=clean(val('encoded','content','description','summary'))[:24000];ministry=clean(val('creator','author','category'))[:180]
+            if url.startswith('http://') and urlparse(url).hostname in {'pib.gov.in','www.pib.gov.in'}:url='https://'+url[7:]
+            if not title or not official(url) or not published:continue
+            q=parse_qs(urlparse(url).query);prid=next((v[0] for k,v in q.items() if k.lower()=='prid'),None);aid='pib-'+prid if prid and prid.isdigit() else 'pib-'+hashlib.sha256(url.encode()).hexdigest()[:20]
+            cats,tags,score,hp=classify(title,body)
+            items.append(dict(id=aid,title=title[:500],url=url,published=published,description=body,ministry=ministry,categories=cats,tags=tags,score=score,hp=hp,source='Press Information Bureau, Government of India',kind='rss'))
+           if not items:raise ValueError('No valid dated PIB items; existing archive preserved')
+           return items
+
+          class Listing(HTMLParser):
+           def __init__(self):super().__init__(convert_charrefs=True);self.text=[];self.current=None;self.head=None;self.ministry='';self.items=[]
+           def handle_starttag(self,t,attrs):
+            if t in ('h3','h4'):self.head=[]
+            if t=='a':self.current=[dict(attrs).get('href',''),[]]
+           def handle_data(self,d):
+            self.text.append(d)
+            if self.head is not None:self.head.append(d)
+            if self.current is not None:self.current[1].append(d)
+           def handle_endtag(self,t):
+            if t in ('h3','h4') and self.head is not None:self.ministry=' '.join(''.join(self.head).split());self.head=None
+            if t=='a' and self.current is not None:
+             u,parts=self.current;self.items.append((u,' '.join(''.join(parts).split()),self.ministry));self.current=None
+
+          def parse_listing(raw):
+           p=Listing();p.feed(raw.decode('utf-8','replace'));m=re.search(r'Displaying\s+\d+\s+Press Releases?\s+.*?\bfor\s+(\d{1,2}-[A-Za-z]+-\d{4})',' '.join(' '.join(p.text).split()),re.I)
+           if not m:raise ValueError('No verified publication date on official listing')
+           published=dt.datetime.strptime(m.group(1),'%d-%B-%Y').replace(tzinfo=dt.timezone(dt.timedelta(hours=5,minutes=30))).astimezone(dt.timezone.utc).isoformat();items=[]
+           for href,title,ministry in p.items:
+            url=urljoin(LISTING,href);q=parse_qs(urlparse(url).query);prid=next((v[0] for k,v in q.items() if k.lower()=='prid'),None)
+            if not title or not official(url) or not prid or not prid.isdigit() or not re.search(r'pressrel(?:e[as]+|ease)[a-z]*\.aspx$',urlparse(url).path,re.I):continue
+            cats,tags,score,hp=classify(title,'')
+            items.append(dict(id='pib-'+prid,title=title[:500],url=url,published=published,description='',ministry=ministry[:180],categories=cats,tags=tags,score=score,hp=hp,source='Press Information Bureau, Government of India',kind='listing'))
+           if not items:raise ValueError('No valid release links on official listing')
+           return items
+
+          def main():
+           ap=argparse.ArgumentParser();ap.add_argument('--fixture',type=Path);ap.add_argument('--output',type=Path,default=OUT);args=ap.parse_args();
+           if args.fixture and args.output.resolve()==OUT.resolve():raise SystemExit('Fixture runs must use a separate --output path; live snapshot protected.')
+           now=dt.datetime.now(dt.timezone.utc);new={};errors=[]
+           for url in (FEEDS[:1] if args.fixture else FEEDS):
+            try:
+             for a in parse(args.fixture.read_bytes() if args.fixture else fetch(url),url):new[a['id']]=a
+            except Exception as e:errors.append(f'{url}: {e}')
+           if not new and not args.fixture:
+            try:
+             for a in parse_listing(fetch(LISTING)):new[a['id']]=a
+             print('Official listing fallback used; headlines and links only.')
+            except Exception as e:errors.append(f'{LISTING}: {e}')
+           if errors:print('\n'.join(errors),file=sys.stderr)
+           if not new:raise SystemExit('No successful source fetch. Snapshot left untouched.')
+           old=json.loads(args.output.read_text()) if args.output.exists() else {'articles':[]};merged={a['id']:a for a in old['articles']};
+           for k,a in new.items():
+            if k not in merged or a['kind']=='rss' or merged[k].get('kind')!='rss':merged[k]=a
+
+           cutoff=(now-dt.timedelta(days=90)).isoformat();articles=sorted((a for a in merged.values() if a['published']>=cutoff),key=lambda a:a['published'],reverse=True)[:2000]
+           if not articles:raise SystemExit('All feed items outside archive window; snapshot left untouched.')
+           out=dict(version=1,updatedAt=now.isoformat(),partial=bool(errors),mode='listing' if all(a['kind']=='listing' for a in new.values()) else 'rss',articles=articles);args.output.parent.mkdir(parents=True,exist_ok=True);tmp=args.output.with_suffix('.tmp');tmp.write_text(json.dumps(out,ensure_ascii=False,separators=(',',':'))+'\n');tmp.replace(args.output);print(f'{len(new)} imported; {len(articles)} retained')
+          if __name__=='__main__':main()
+          PIB_PYTHON
+          python3 scripts/update_pib.py
+      - name: Publish public JSON snapshot
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add current-affairs/feed.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Refresh PIB current affairs snapshot'
+          git pull --rebase
+          git push
