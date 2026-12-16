@@ -21,7 +21,8 @@ jobs:
           cat > scripts/update_pib.py <<'PIB_PYTHON'
           #!/usr/bin/env python3
           """Fetch public PIB RSS and publish a bounded, attributed, static snapshot."""
-          import argparse, datetime as dt, hashlib, html, json, re, sys, time
+          import argparse, datetime as dt, hashlib, html, json, re, sys, time, unicodedata
+          from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
           from urllib.parse import urlparse, parse_qs, urljoin
           from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -34,7 +35,7 @@ jobs:
           FEEDS=['https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3','https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=1']
           RULES={
           'Himachal Pradesh':['himachal pradesh','shimla','kullu','kangra','mandi district','chamba','kinnaur','lahaul','spiti','solan','sirmaur','bilaspur district','una district','hamirpur district'],
-          'Polity & Governance':['cabinet','parliament','constitution','legislation','bill','act','governance','commission','election','judiciary','panchayat','scheme','policy'],
+          'Polity & Governance':['cabinet','parliament','constitution','legislation','bill','act','governance','commission','election','elections','legislative council','legislative assembly','election commission','judiciary','panchayat','scheme','policy'],
           'Economy':['economy','gdp','inflation','trade','export','investment','budget','tax','banking','finance','manufacturing','employment','msme','infrastructure'],
           'Environment':['biodiversity','wetland','ramsar','climate','forest','wildlife','conservation','renewable energy','green hydrogen','pollution','national park','species'],
           'Science & Technology':['isro','space','satellite','semiconductor','quantum','artificial intelligence','biotechnology','research','technology','innovation','digital','mission'],
@@ -52,10 +53,10 @@ jobs:
            def redirect_request(self,req,fp,code,msg,headers,newurl):
             if not official(newurl): raise ValueError('Non-PIB redirect')
             return super().redirect_request(req,fp,code,msg,headers,newurl)
-          def fetch(url):
+          def fetch(url,timeout=25):
            if not official(url):raise ValueError('Non-PIB URL')
            req=Request(url,headers={'User-Agent':'MCQPlayground-PIBReader/1.0 (public RSS reader)','Accept':'application/rss+xml, application/xml, text/xml, text/html;q=0.8'})
-           with build_opener(SafeRedirect()).open(req,timeout=25) as r:
+           with build_opener(SafeRedirect()).open(req,timeout=timeout) as r:
             data=r.read(5_000_001)
             if len(data)>5_000_000:raise ValueError('Response too large')
             return data
@@ -130,6 +131,51 @@ jobs:
            if not items:raise ValueError('No valid release links on official listing')
            return items
 
+
+          # Read only the public release between its official posting and release-ID markers.
+          class ReleaseText(HTMLParser):
+           def __init__(self):super().__init__(convert_charrefs=True);self.parts=[];self.skip=0
+           def handle_starttag(self,t,a):
+            if t in ('script','style','noscript','iframe','svg','template'):self.skip+=1
+            elif not self.skip and t in ('p','br','li','div','section','article','h1','h2','h3','h4','h5','tr','table','ul','ol','hr'):self.parts.append('\n')
+           def handle_endtag(self,t):
+            if t in ('script','style','noscript','iframe','svg','template'):self.skip=max(0,self.skip-1)
+            elif not self.skip:
+             if t in ('td','th'):self.parts.append(' | ')
+             elif t in ('p','li','div','section','article','h1','h2','h3','h4','h5','tr','table','ul','ol'):self.parts.append('\n')
+           def handle_data(self,d):
+            if not self.skip:self.parts.append(d)
+          def normalized(s):return ' '.join(re.findall(r'\w+',unicodedata.normalize('NFKC',s).casefold()))
+          def parse_release(raw,a):
+           p=ReleaseText();p.feed(raw.decode('utf-8-sig','replace'));text=''.join(p.parts);text='\n'.join(x for line in text.splitlines() if (x:=' '.join(line.split()).strip(' |')))
+           prid=a['id'].removeprefix('pib-')
+           if not prid.isdigit():raise ValueError('Missing numeric release ID')
+           stamp=re.compile(r'Posted\s+On\s*:\s*(\d{1,2}\s+[A-Za-z]+\s+\d{4})\s+(\d{1,2}:\d{2})\s*([AP]M)\s+by\s+PIB(?:[^\n]*)',re.I)
+           marker=re.compile(r'\(?\s*Release\s*ID\s*:\s*'+re.escape(prid)+r'\b\s*\)?',re.I)
+           title=normalized(a['title']); needle=' '.join(title.split()[:10])
+           if not needle:raise ValueError('Missing title')
+           for m in stamp.finditer(text):
+            if needle not in normalized(text[max(0,m.start()-2500):m.start()]):continue
+            end=marker.search(text,m.end())
+            if not end:continue
+            body=text[m.end():end.start()].strip()
+            # Stop before boilerplate; keep content including rows and section headings.
+            body=re.split(r'(?im)^\s*\*{3,}\s*$',body,maxsplit=1)[0].strip()
+            if len(body)<35 or not re.search(r'[A-Za-z]{3}',body):continue
+            if re.search(r'(?i)visitor counter|read this release in:|javascript must be enabled|skip to main content',body):continue
+            published=dt.datetime.strptime(m.group(1)+' '+m.group(2)+m.group(3).upper(),'%d %b %Y %I:%M%p') if len(m.group(1).split()[1])==3 else dt.datetime.strptime(m.group(1)+' '+m.group(2)+m.group(3).upper(),'%d %B %Y %I:%M%p')
+            published=published.replace(tzinfo=dt.timezone(dt.timedelta(hours=5,minutes=30))).astimezone(dt.timezone.utc).isoformat()
+            return body[:24000],published,len(body)>24000
+           raise ValueError('Could not verify article title, posting time and release ID')
+          def enrich(a):
+           a=dict(a);a['detailAttemptAt']=dt.datetime.now(dt.timezone.utc).isoformat()
+           try:
+            body,published,truncated=parse_release(fetch(a['url'],timeout=15),a)
+            a.update(description=body,published=published,kind='detail',bodyTruncated=truncated)
+            a['categories'],a['tags'],a['score'],a['hp']=classify(a['title'],body)
+            return a,None
+           except Exception as e:return a,str(e)
+
           def main():
            ap=argparse.ArgumentParser();ap.add_argument('--fixture',type=Path);ap.add_argument('--output',type=Path,default=OUT);args=ap.parse_args();
            if args.fixture and args.output.resolve()==OUT.resolve():raise SystemExit('Fixture runs must use a separate --output path; live snapshot protected.')
@@ -141,17 +187,32 @@ jobs:
            if not new and not args.fixture:
             try:
              for a in parse_listing(fetch(LISTING)):new[a['id']]=a
-             print('Official listing fallback used; headlines and links only.')
+             print('Official listing fallback used; individual release pages will be retrieved next.')
             except Exception as e:errors.append(f'{LISTING}: {e}')
            if errors:print('\n'.join(errors),file=sys.stderr)
            if not new:raise SystemExit('No successful source fetch. Snapshot left untouched.')
            old=json.loads(args.output.read_text()) if args.output.exists() else {'articles':[]};merged={a['id']:a for a in old['articles']};
            for k,a in new.items():
-            if k not in merged or a['kind']=='rss' or merged[k].get('kind')!='rss':merged[k]=a
-
+            prev=merged.get(k)
+            if prev and prev.get('kind')=='detail':continue
+            if prev and prev.get('description') and not a.get('description'):continue
+            if prev and prev.get('detailAttemptAt'):a['detailAttemptAt']=prev['detailAttemptAt']
+            merged[k]=a
+           # Fetch a bounded batch on each run; unattempted articles first, then oldest failures.
+           if not args.fixture:
+            pending=[a for a in merged.values() if a.get('kind')!='detail' and a['published']>=(now-dt.timedelta(days=90)).isoformat()]
+            pending.sort(key=lambda a:a['published'],reverse=True)
+            pending.sort(key=lambda a:a.get('detailAttemptAt',''))
+            batch=pending[:60];success=0
+            with ThreadPoolExecutor(max_workers=4) as pool:
+             for a,error in pool.map(enrich,batch):
+              merged[a['id']]=a
+              if error:print(f"Detail {a['id']}: {error}",file=sys.stderr)
+              else:success+=1
+            print(f'Individual releases extracted: {success}/{len(batch)}; {max(0,len(pending)-len(batch))} awaiting a later run.')
            cutoff=(now-dt.timedelta(days=90)).isoformat();articles=sorted((a for a in merged.values() if a['published']>=cutoff),key=lambda a:a['published'],reverse=True)[:2000]
            if not articles:raise SystemExit('All feed items outside archive window; snapshot left untouched.')
-           out=dict(version=1,updatedAt=now.isoformat(),partial=bool(errors),mode='listing' if all(a['kind']=='listing' for a in new.values()) else 'rss',articles=articles);args.output.parent.mkdir(parents=True,exist_ok=True);tmp=args.output.with_suffix('.tmp');tmp.write_text(json.dumps(out,ensure_ascii=False,separators=(',',':'))+'\n');tmp.replace(args.output);print(f'{len(new)} imported; {len(articles)} retained')
+           out=dict(version=1,updatedAt=now.isoformat(),partial=bool(errors),mode='detail' if any(a.get('kind')=='detail' for a in articles) else ('listing' if all(a['kind']=='listing' for a in new.values()) else 'rss'),articles=articles);args.output.parent.mkdir(parents=True,exist_ok=True);tmp=args.output.with_suffix('.tmp');tmp.write_text(json.dumps(out,ensure_ascii=False,separators=(',',':'))+'\n');tmp.replace(args.output);print(f'{len(new)} imported; {len(articles)} retained')
           if __name__=='__main__':main()
           PIB_PYTHON
           python3 scripts/update_pib.py
