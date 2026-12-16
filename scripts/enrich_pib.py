@@ -31,7 +31,7 @@ PROMPT = (
     'hp (string analytical prompt or empty), mains (array of analytical prompts), questions (array '
     'of {q,opts,exp,evidence}). If no useful content, scores below 35 and empty facts/questions. '
     'Evidence MUST be verbatim from supplied text. Do not invent an answer for a poorly formed '
-    'question. Keep total output under 2200 words.'
+    'question. Keep total output under 1100 words. Use short exact evidence quotes. Never wrap JSON in Markdown.'
 )
 
 def norm(s):return ' '.join(str(s).split())
@@ -83,31 +83,77 @@ def error_detail(e,key):
         return 'No structured error detail returned.'
 
 
-def call(key,content,*,test=False,before_attempt=None):
-    # In diagnostic mode retry primary once before trying alternate free model.
-    # In scheduled mode use at most two attempts per article; every HTTP call
-    # consumes one unit of the existing six-request daily budget.
+# Structured JSON contract for the existing website. Keep the archive schema unchanged.
+STR={'type':'string'}
+INT={'type':'integer','minimum':0,'maximum':100}
+def obj(fields):return {'type':'object','properties':fields,'required':list(fields)}
+def arr(items,cap):return {'type':'array','items':items,'maxItems':cap}
+FACT=obj({'text':STR,'evidence':STR})
+QUESTION=obj({'q':STR,'opts':{'type':'array','items':STR,'minItems':4,'maxItems':4},'exp':STR,'evidence':STR})
+SCHEMA=obj({'summary':STR,'domain':STR,'hpas':INT,'upsc':INT,'facts':arr(FACT,12),
+            'traps':arr(FACT,3),'study_links':arr(STR,4),'hp':STR,'mains':arr(STR,2),
+            'questions':arr(QUESTION,3)})
+TEST_SCHEMA=obj({'ok':{'type':'boolean'}})
+
+class ResponseError(ValueError):pass
+
+def decode_response(response):
+    if not isinstance(response,dict):raise ResponseError('API response is not an object')
+    candidates=response.get('candidates') or []
+    if not candidates:
+        reason=(response.get('promptFeedback') or {}).get('blockReason','not supplied')
+        raise ResponseError(f'No candidate; blockReason={reason}')
+    c=candidates[0]
+    finish=c.get('finishReason','unknown')
+    parts=(c.get('content') or {}).get('parts') or []
+    output=''.join(p['text'] for p in parts if isinstance(p,dict) and not p.get('thought') and isinstance(p.get('text'),str)).strip().lstrip('\ufeff').strip()
+    usage=response.get('usageMetadata') or {}
+    print(f'Response: finish={finish}; visible chars={len(output)}; output tokens={usage.get("candidatesTokenCount","?")}; thinking tokens={usage.get("thoughtsTokenCount","?")}',flush=True)
+    if finish!='STOP':raise ResponseError(f'Incomplete generation: {finish}')
+    if not output:raise ResponseError('No visible JSON text in candidate')
+    # Accept a single complete fenced JSON object, but never repair truncated JSON
+    # or extract an arbitrary fragment from a longer untrusted reply.
+    fenced=re.fullmatch(r'```(?:json)?\s*(.*?)\s*```',output,re.I|re.S)
+    if fenced:output=fenced.group(1).strip()
+    try:result=json.loads(output)
+    except json.JSONDecodeError as e:
+        raise ResponseError(f'Invalid JSON: {e.msg} at line {e.lineno}, column {e.colno} (length={len(output)})') from None
+    if not isinstance(result,dict):raise ResponseError('Expected a JSON object')
+    return result
+
+def call(key,content,*,test=False,before_attempt=None,validator=None):
     models=[MODEL,MODEL,FALLBACK] if test else [MODEL,FALLBACK]
-    body={'contents':[{'parts':[{'text':content}]}],
-          'generationConfig':{'responseMimeType':'application/json',
-                              'maxOutputTokens':1024 if test else 8192}}
+    schema=TEST_SCHEMA if test else SCHEMA
     for i,model in enumerate(models):
         if before_attempt:before_attempt()
         print(f'Gemini attempt {i+1}/{len(models)}: {model}',flush=True)
+        prompt=content if i==0 else content+'\nReturn exactly one complete JSON object matching the schema. Keep it compact; use at most six facts and two MCQs on this retry.'
+        body={'contents':[{'parts':[{'text':prompt}]}],
+              'generationConfig':{'responseMimeType':'application/json','responseJsonSchema':schema,
+                                  'maxOutputTokens':1024 if test else 12288}}
         req=urllib.request.Request(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',data=json.dumps(body).encode(),headers={'Content-Type':'application/json','x-goog-api-key':key})
         try:
-            with urllib.request.urlopen(req,timeout=60) as r: response=json.load(r)
+            with urllib.request.urlopen(req,timeout=60) as r:
+                try:response=json.load(r)
+                except (ValueError,UnicodeError):raise ResponseError('API envelope is not valid JSON') from None
+            result=decode_response(response)
+            if not all(k in result for k in schema['required']):raise ResponseError('Required JSON fields missing')
+            if test and result.get('ok') is not True:raise ResponseError('Unexpected connection test reply')
+            if validator:result=validator(result)
+            print(f'Generation succeeded: {model}',flush=True)
+            return result,model
         except urllib.error.HTTPError as e:
-            print(f'{model}: HTTP {e.code} — {error_detail(e,key)}',flush=True)
-            # Do not retry quota or auth errors. Only retry transient server
-            # errors, or switch model for a missing model endpoint.
-            if i+1>=len(models) or e.code not in (500,502,503,504,404):raise
-            if e.code==404 and models[i+1]==model:continue
+            detail=error_detail(e,key)
+            print(f'{model}: HTTP {e.code} — {detail}',flush=True)
+            # Do not retry authentication or quota failures. A schema-specific 400
+            # can justify switching to the other model, but not removing validation.
+            schema_error=e.code==400 and bool(re.search(r'schema|response.?format',detail,re.I))
+            if i+1>=len(models) or (e.code not in (500,502,503,504,404) and not schema_error):raise
+            if (e.code==404 or schema_error) and models[i+1]==model:continue
             delay=3*(2**i)
             hint=e.headers.get('Retry-After','') if e.headers else ''
             if hint:
-                try:
-                    delay=max(delay,int(hint))
+                try:delay=max(delay,int(hint))
                 except ValueError:
                     from email.utils import parsedate_to_datetime
                     try:delay=max(delay,(parsedate_to_datetime(hint)-dt.datetime.now(dt.timezone.utc)).total_seconds())
@@ -115,12 +161,14 @@ def call(key,content,*,test=False,before_attempt=None):
             if delay>60:
                 print('Server requested a longer pause; stopping this run.',flush=True);raise
             time.sleep(delay)
-            continue
-        c=response.get('candidates',[{}])[0]
-        if c.get('finishReason')!='STOP':raise ValueError('generation incomplete')
-        result=json.loads(''.join(p.get('text','') for p in c.get('content',{}).get('parts',[]) if not p.get('thought')))
-        print(f'Generation succeeded: {model}',flush=True)
-        return result,model
+        except (ValueError,TypeError,KeyError,IndexError,TimeoutError,urllib.error.URLError) as e:
+            # Messages from our own validators are safe; never log model output or URLs.
+            detail=str(e) if isinstance(e,ResponseError) or type(e) is ValueError else type(e).__name__
+            detail=detail.replace(key,'[REDACTED]')
+            print(f'{model}: response rejected — {detail[:300]}',flush=True)
+            if i+1>=len(models):raise
+            print('Retrying with another permitted attempt.',flush=True)
+
 
 def main():
     key=os.environ.get('GEMINI_API_KEY','')
@@ -149,15 +197,28 @@ def main():
     def reserve():
         if state['budget']['attempts']>=maxday:raise RequestBudgetExhausted()
         state['budget']['attempts']+=1;save() # every generation request, including retries
+    saved=0; useful=0; failure=False
+    print(f'Eligible uncached articles: {len(candidates)}',flush=True)
     for a in candidates[:max(0,min(maxrun,maxday-state['budget']['attempts']))]:
         try:
-            raw,used_model=call(key,PROMPT+'\nRELEASE DATA:\n'+json.dumps({k:a.get(k) for k in ['title','ministry','published','url']}|{'description':a['description'][:24000]},ensure_ascii=False),before_attempt=reserve)
-            v=validate(raw,a);state['articles'][a['id']]={'hash':digest(a),'model':used_model,'notes':v};save();print('Processed',a['id'])
+            v,used_model=call(key,PROMPT+'\nRELEASE DATA:\n'+json.dumps({k:a.get(k) for k in ['title','ministry','published','url']}|{'description':a['description'][:24000]},ensure_ascii=False),before_attempt=reserve,validator=lambda raw:validate(raw,a))
+            state['articles'][a['id']]={'hash':digest(a),'model':used_model,'notes':v};save();saved+=1
+            if v['facts']:useful+=1
+            print('Processed',a['id'],f"| facts: {len(v['facts'])} | MCQs: {len(v['questions'])}",flush=True)
         except RequestBudgetExhausted:
             print('Daily generation request budget exhausted; existing notes preserved');break
         except urllib.error.HTTPError as e:
-            print('Gemini HTTP',e.code,'— stopping this run; existing notes preserved');break
-        except (ValueError,KeyError,IndexError,TimeoutError,urllib.error.URLError) as e:
-            print('Generation rejected or unavailable:',type(e).__name__);break
+            failure=True;print('Gemini HTTP',e.code,'— stopping this run; existing notes preserved');break
+        except (ValueError,TypeError,KeyError,IndexError,TimeoutError,urllib.error.URLError) as e:
+            failure=True;print('Generation rejected or unavailable:',type(e).__name__);break
     save();print('Daily attempts:',state['budget']['attempts'],'Cached articles:',len(state['articles']))
+    status='NOTES SAVED' if useful else ('NO USABLE NOTES GENERATED' if failure else 'NO NEW HIGH-YIELD NOTES')
+    report=f'{status} | New records: {saved} | New articles with facts: {useful} | Daily attempts: {state["budget"]["attempts"]}/6'
+    print(report,flush=True)
+    if failure:print('::warning::Gemini article generation failed or was incomplete. Existing notes and attempt budget preserved.',flush=True)
+    summary=os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary,'a',encoding='utf-8') as f:f.write('## Gemini PIB intelligence\n\n'+report+'\n')
+    # Do not fail before the existing publish step: it must persist the request budget.
+
 if __name__=='__main__':main()
